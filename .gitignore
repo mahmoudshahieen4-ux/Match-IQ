@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+runs/
+
+# Project heavy media & outputs
+data/
+outputs/frames/
+outputs/detect/
+*.mp4
+*.pt
+
+# Next.js / Node
+dashboard/node_modules/
+dashboard/.next/
+dashboard/out/
+.env*

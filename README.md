@@ -20,6 +20,12 @@ Run from this directory:
 python pipeline.py --video "data\match (1).mp4"
 ```
 
+Process every video and resume only incomplete or differently configured matches with:
+
+```powershell
+python pipeline.py --all
+```
+
 Use `--target-fps`, `--confidence`, `--image-size`, and `--team-clusters` to configure processing. `--skip-team-classification` leaves team values unknown while still producing detections, tracks, visualizations, and unified match data.
 
 ## Outputs

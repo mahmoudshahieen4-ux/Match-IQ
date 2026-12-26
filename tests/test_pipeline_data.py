@@ -42,10 +42,18 @@ class FrameExtractionTests(unittest.TestCase):
                 [entry["frame_index"] for entry in sampled],
                 list(range(7)),
             )
-            first_frame = cv2.imread(
-                str(temporary / "frames" / "match_4" / sampled[0]["frame"])
-            )
+            first_frame_path = temporary / "frames" / "match_4" / sampled[0]["frame"]
+            first_frame_mtime = first_frame_path.stat().st_mtime_ns
+            first_frame = cv2.imread(str(first_frame_path))
             self.assertEqual((first_frame.shape[1], first_frame.shape[0]), (32, 24))
+
+            extract_frames(
+                video_path,
+                output_root=temporary / "frames",
+                target_fps=3.0,
+                resize_to=(32, 24),
+            )
+            self.assertEqual(first_frame_path.stat().st_mtime_ns, first_frame_mtime)
 
 
 class UnifiedMatchDataTests(unittest.TestCase):

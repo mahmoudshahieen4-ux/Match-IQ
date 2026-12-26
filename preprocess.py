@@ -57,8 +57,6 @@ def extract_frames(
     match_id = match_id_for_video(video_path)
     save_dir = output_root / match_id
     save_dir.mkdir(parents=True, exist_ok=True)
-    for stale_frame in save_dir.glob("frame_[0-9][0-9][0-9][0-9][0-9].jpg"):
-        stale_frame.unlink()
 
     sampled_frames: list[dict[str, object]] = []
     source_index = 0
@@ -76,7 +74,17 @@ def extract_frames(
                     frame = cv2.resize(frame, resize_to, interpolation=cv2.INTER_AREA)
                 frame_name = f"frame_{sample_index:05d}.jpg"
                 frame_path = save_dir / frame_name
-                if not cv2.imwrite(str(frame_path), frame):
+                if frame_path.is_file():
+                    cached_frame = cv2.imread(str(frame_path))
+                    if (
+                        cached_frame is None
+                        or cached_frame.shape[1] != resize_to[0]
+                        or cached_frame.shape[0] != resize_to[1]
+                    ):
+                        raise ValueError(
+                            f"Existing extracted frame is unreadable or has the wrong size: {frame_path}"
+                        )
+                elif not cv2.imwrite(str(frame_path), frame):
                     raise OSError(f"Unable to write extracted frame: {frame_path}")
                 sampled_frames.append({
                     "frame_index": sample_index,

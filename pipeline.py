@@ -2,6 +2,7 @@ import argparse
 import csv
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,75 @@ def write_json(path: Path, value: Any) -> None:
     )
     json.loads(temporary_path.read_text(encoding="utf-8"))
     temporary_path.replace(path)
+
+
+def natural_key(path: Path) -> list[object]:
+    return [
+        int(token) if token.isdigit() else token.lower()
+        for token in re.split(r"(\d+)", path.name)
+    ]
+
+
+def has_complete_outputs(
+    match_id: str,
+    target_fps: float,
+    confidence: float,
+    image_size: int,
+    team_clusters: int,
+    classify_teams: bool,
+) -> bool:
+    output_path = MATCH_OUTPUT_ROOT / f"{match_id}.json"
+    try:
+        document = json.loads(output_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except json.JSONDecodeError as error:
+        LOGGER.warning("Ignoring invalid existing result %s: %s", output_path, error)
+        return False
+
+    frames = document.get("frames") if isinstance(document, dict) else None
+    statistics = document.get("statistics") if isinstance(document, dict) else None
+    processing = document.get("processing_metadata") if isinstance(document, dict) else None
+    annotated_dir = (
+        ROOT
+        / "outputs"
+        / "team_classification"
+        / "visualization"
+        / match_id
+        / "annotated_frames"
+    )
+    annotated_video = (
+        ROOT
+        / "outputs"
+        / "team_classification"
+        / "visualization"
+        / match_id
+        / "team_classified.mp4"
+    )
+    tracking_dir = ROOT / "outputs" / "tracking" / match_id / "annotated_frames"
+    detection_dir = ROOT / "outputs" / "detect" / match_id
+    return (
+        isinstance(document, dict)
+        and document.get("schema_version") == 1
+        and document.get("match_id") == match_id
+        and isinstance(frames, list)
+        and len(frames) > 0
+        and isinstance(statistics, dict)
+        and statistics.get("total_processed_frames") == len(frames)
+        and isinstance(processing, dict)
+        and processing.get("target_fps") == target_fps
+        and processing.get("confidence_threshold") == confidence
+        and processing.get("image_size") == image_size
+        and processing.get("team_clusters") == (team_clusters if classify_teams else None)
+        and processing.get("team_classifier") == (
+            "ResNet18 + K-Means" if classify_teams else None
+        )
+        and len(list(annotated_dir.glob("frame_*.jpg"))) == len(frames)
+        and len(list(tracking_dir.glob("frame_*.jpg"))) == len(frames)
+        and len(list(detection_dir.glob("frame_*.jpg"))) == len(frames)
+        and annotated_video.is_file()
+        and annotated_video.stat().st_mtime_ns >= output_path.stat().st_mtime_ns
+    )
 
 
 def run_match(
@@ -159,11 +229,70 @@ def run_match(
     return output_path
 
 
+def run_all(
+    target_fps: float,
+    confidence: float,
+    image_size: int,
+    team_clusters: int,
+    classify_teams: bool,
+) -> None:
+    videos = sorted((ROOT / "data").glob("*.mp4"), key=natural_key)
+    if not videos:
+        raise FileNotFoundError(f"No input videos found in {ROOT / 'data'}")
+
+    completed = 0
+    skipped = 0
+    failures: list[str] = []
+    for index, video_path in enumerate(videos, start=1):
+        match_id = re.sub(r"[^A-Za-z0-9_-]+", "_", video_path.stem).strip("_")
+        match = re.fullmatch(r"match_(\d+)", match_id, re.IGNORECASE)
+        if match:
+            match_id = f"match_{int(match.group(1))}"
+        if has_complete_outputs(
+            match_id,
+            target_fps,
+            confidence,
+            image_size,
+            team_clusters,
+            classify_teams,
+        ):
+            skipped += 1
+            print(f"[SKIP {index}/{len(videos)}] {match_id}: complete outputs already exist")
+            continue
+
+        print(f"[START {index}/{len(videos)}] {match_id}: {video_path.name}")
+        try:
+            run_match(
+                video_path,
+                target_fps=target_fps,
+                confidence=confidence,
+                image_size=image_size,
+                team_clusters=team_clusters,
+                classify_teams=classify_teams,
+            )
+        except Exception as error:
+            LOGGER.exception("Failed processing %s", video_path.name)
+            failures.append(f"{match_id}: {error}")
+            print(f"[FAILED {index}/{len(videos)}] {match_id}: {error}")
+        else:
+            completed += 1
+            print(f"[FINISHED {index}/{len(videos)}] {match_id}")
+
+    print(
+        f"[BATCH SUMMARY] completed={completed}, skipped={skipped}, "
+        f"failed={len(failures)}, total={len(videos)}"
+    )
+    if failures:
+        raise RuntimeError("Some videos failed: " + "; ".join(failures))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run preprocessing, YOLO11/BoT-SORT, team classification, and export."
     )
-    parser.add_argument("--video", required=True, type=Path, help="Input match video")
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument("--video", type=Path, help="Process one input match video")
+    input_group.add_argument("--all", action="store_true", help="Process all videos, skipping complete outputs")
     parser.add_argument("--target-fps", type=float, default=5.0)
     parser.add_argument("--confidence", type=float, default=CONFIDENCE)
     parser.add_argument("--image-size", type=int, default=IMAGE_SIZE)
@@ -176,15 +305,24 @@ def main() -> None:
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(levelname)s: %(message)s",
     )
-    output_path = run_match(
-        args.video.resolve(),
-        target_fps=args.target_fps,
-        confidence=args.confidence,
-        image_size=args.image_size,
-        team_clusters=args.team_clusters,
-        classify_teams=not args.skip_team_classification,
-    )
-    print(f"[DONE] Unified match data: {output_path}")
+    if args.all:
+        run_all(
+            target_fps=args.target_fps,
+            confidence=args.confidence,
+            image_size=args.image_size,
+            team_clusters=args.team_clusters,
+            classify_teams=not args.skip_team_classification,
+        )
+    else:
+        output_path = run_match(
+            args.video.resolve(),
+            target_fps=args.target_fps,
+            confidence=args.confidence,
+            image_size=args.image_size,
+            team_clusters=args.team_clusters,
+            classify_teams=not args.skip_team_classification,
+        )
+        print(f"[DONE] Unified match data: {output_path}")
 
 
 if __name__ == "__main__":

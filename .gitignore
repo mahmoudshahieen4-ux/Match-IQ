@@ -18,7 +18,7 @@ outputs/matches/
 *.pt
 
 # Next.js / Node
-dashboard/node_modules/
-dashboard/.next/
-dashboard/out/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
 .env*

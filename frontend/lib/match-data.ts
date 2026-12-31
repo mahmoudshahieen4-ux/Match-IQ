@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import type { Point } from "@/lib/types";
 import type {
   Detection,
   DistributionItem,
@@ -48,13 +49,105 @@ function nullableString(value: unknown, fieldName: string): string | null {
   if (typeof value !== "string") throw new Error(`Invalid ${fieldName}`);
   return value;
 }
+///////////////////////////////////////////////////////////////////
+
+
+// حدود الثقة قابلة للمعايرة حسب نتائج الـ Pipeline.
+const MIN_TEAM_CONFIDENCE = 0.55;
+const MIN_TEAM_VOTE_SHARE = 0.6;
+const MIN_TEAM_VOTE_MARGIN = 0.15;
+
+function parsePitchPolygon(value: unknown): Point[] | undefined {
+  if (!Array.isArray(value) || value.length < 3) {
+    return undefined;
+  }
+
+  const points: Point[] = [];
+
+  for (const point of value) {
+    if (
+      !Array.isArray(point) ||
+      point.length !== 2 ||
+      typeof point[0] !== "number" ||
+      typeof point[1] !== "number" ||
+      !Number.isFinite(point[0]) ||
+      !Number.isFinite(point[1])
+    ) {
+      throw new Error("Invalid pitch polygon");
+    }
+
+    points.push([point[0], point[1]]);
+  }
+
+  return points;
+}
+
+// اختبار هل نقطة تقع داخل Polygon.
+function isPointInsidePolygon(point: Point, polygon: Point[]): boolean {
+  const [x, y] = point;
+  let inside = false;
+
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const [xi, yi] = polygon[i];
+    const [xj, yj] = polygon[j];
+
+    const intersects =
+      yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi;
+
+    if (intersects) {
+      inside = !inside;
+    }
+  }
+
+  return inside;
+}
+
+// نقطة القدم: منتصف أسفل Bounding Box.
+function getFootPoint(bbox: Detection["bbox"]): Point {
+  const [x1, , x2, y2] = bbox;
+
+  return [(x1 + x2) / 2, y2];
+}
+
+function isEligiblePlayer(detection: Detection): boolean {
+  if (detection.class_name !== "person" || detection.on_pitch !== true) {
+    return false;
+  }
+
+  if (
+    detection.role === "referee" ||
+    detection.role === "unknown" ||
+    detection.role === "out_of_pitch_person" ||
+    detection.role === "sports_ball"
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function isEligibleTeamMember(detection: Detection): boolean {
+  return (
+    isEligiblePlayer(detection) &&
+    detection.track_id !== null &&
+    detection.team_id !== null
+  );
+}
+///////////////////////////////////////////////////////////////////////////////
+
+
+
 
 function parseDetection(value: unknown): Detection {
   const input = record(value);
-  if (!input) throw new Error("Invalid detection record");
+
+  if (!input) {
+    throw new Error("Invalid detection record");
+  }
 
   const bbox = input.bbox;
   const confidence = input.confidence ?? input.conf;
+
   if (
     typeof input.class_id !== "number" ||
     !Number.isInteger(input.class_id) ||
@@ -65,7 +158,10 @@ function parseDetection(value: unknown): Detection {
     confidence > 1 ||
     !Array.isArray(bbox) ||
     bbox.length !== 4 ||
-    !bbox.every((coordinate) => typeof coordinate === "number" && Number.isFinite(coordinate)) ||
+    !bbox.every(
+      (coordinate) =>
+        typeof coordinate === "number" && Number.isFinite(coordinate),
+    ) ||
     bbox[0] < 0 ||
     bbox[1] < 0 ||
     bbox[2] <= bbox[0] ||
@@ -75,30 +171,28 @@ function parseDetection(value: unknown): Detection {
   }
 
   const trackId = input.track_id === "" ? null : input.track_id;
+
   const teamId = input.team_id === "" ? null : input.team_id;
+
   const teamConfidence = input.team_confidence ?? input.team_vote_confidence;
-  const role =
-    input.role === "outfield_player" ||
-    input.role === "player" ||
-    input.role === "goalkeeper" ||
-    input.role === "referee" ||
-    input.role === "out_of_pitch_person" ||
-    input.role === "sports_ball" ||
-    input.role === "unknown"
-      ? input.role
-      : undefined;
+
+  const validRoles = [
+    "player",
+    "outfield_player",
+    "goalkeeper",
+    "referee",
+    "out_of_pitch_person",
+    "sports_ball",
+    "unknown",
+  ] as const;
+
+  const role = validRoles.includes(input.role as (typeof validRoles)[number])
+    ? (input.role as Detection["role"])
+    : undefined;
+
   const explicitOnPitch =
     typeof input.on_pitch === "boolean" ? input.on_pitch : null;
-  const onPitch =
-    explicitOnPitch ??
-    (role === "out_of_pitch_person"
-      ? false
-      : role === "outfield_player" ||
-          role === "player" ||
-          role === "goalkeeper" ||
-          role === "referee"
-        ? true
-        : null);
+
   if (
     (trackId !== undefined && trackId !== null && !isTeamId(trackId)) ||
     (teamId !== undefined && teamId !== null && !isTeamId(teamId)) ||
@@ -112,24 +206,73 @@ function parseDetection(value: unknown): Detection {
     throw new Error("Invalid tracking or team assignment");
   }
 
+  let onPitch = explicitOnPitch;
+
+  if (onPitch === null) {
+    if (role === "out_of_pitch_person") {
+      onPitch = false;
+    } else if (
+      role === "player" ||
+      role === "outfield_player" ||
+      role === "goalkeeper" ||
+      role === "referee"
+    ) {
+      onPitch = true;
+    }
+  }
+
+  let normalizedTeamId = teamId == null ? null : teamId;
+
+  let normalizedTeamConfidence = teamConfidence == null ? null : teamConfidence;
+
+  const isOutOfPitch =
+    typeof input.is_out_of_pitch === "boolean"
+      ? input.is_out_of_pitch
+      : role === "out_of_pitch_person"
+        ? true
+        : onPitch === false;
+
+  // لا نسمح بإسناد فريق لحكم أو شخص خارج الملعب.
+  if (
+    role === "referee" ||
+    role === "out_of_pitch_person" ||
+    role === "unknown" ||
+    role === "sports_ball" ||
+    isOutOfPitch === true
+  ) {
+    normalizedTeamId = null;
+    normalizedTeamConfidence = null;
+  }
+
+  // إذا كانت البيانات متناقضة، لا نخمن التصنيف.
+  if (explicitOnPitch === true && role === "out_of_pitch_person") {
+    onPitch = null;
+    normalizedTeamId = null;
+    normalizedTeamConfidence = null;
+  }
+
   return {
     class_id: input.class_id,
     class_name: input.class_name,
     confidence,
+
     bbox: [bbox[0], bbox[1], bbox[2], bbox[3]],
+
     track_id: trackId == null ? null : trackId,
-    team_id: teamId == null ? null : teamId,
-    team_confidence: teamConfidence == null ? null : teamConfidence,
+
+    team_id: normalizedTeamId,
+
+    team_confidence: normalizedTeamConfidence,
+
     role,
-    is_out_of_pitch:
-      typeof input.is_out_of_pitch === "boolean"
-        ? input.is_out_of_pitch
-        : role === "out_of_pitch_person"
-          ? true
-          : undefined,
+
+    is_out_of_pitch: isOutOfPitch,
+
     on_pitch: onPitch,
   };
 }
+
+
 
 function parseFrames(value: unknown): FrameData[] {
   if (!Array.isArray(value)) throw new Error("Match JSON must contain a frame array");
@@ -201,24 +344,71 @@ function parseMetadata(value: unknown, expectedMatchId: string): MatchData {
         duration: nullableNumber(video.duration, "video duration"),
       }
     : null;
-  const processingMetadata = processing
-    ? {
-        target_fps: nullableNumber(processing.target_fps, "target FPS"),
-        frame_width: nullableNumber(processing.frame_width, "processed frame width"),
-        frame_height: nullableNumber(processing.frame_height, "processed frame height"),
-        detector: nullableString(processing.detector, "detector name"),
-        tracker: nullableString(processing.tracker, "tracker name"),
-        team_classifier: nullableString(processing.team_classifier, "team classifier"),
-        processing_started_at: nullableString(processing.processing_started_at, "processing start"),
-        processing_finished_at: nullableString(processing.processing_finished_at, "processing finish"),
-        detector_weights: nullableString(processing.detector_weights, "detector weights"),
-        tracker_config: nullableString(processing.tracker_config, "tracker config"),
-        team_feature_model: nullableString(processing.team_feature_model, "feature model"),
-        pipeline_version: nullableString(processing.pipeline_version, "pipeline version"),
-        pitch_top_ratio: nullableNumber(processing.pitch_top_ratio, "pitch top ratio"),
-        pitch_filter: record(processing.pitch_filter) ?? undefined,
-      }
-    : null;
+
+const processingMetadata: ProcessingMetadata | null = processing
+  ? {
+      target_fps: nullableNumber(processing.target_fps, "target FPS"),
+
+      frame_width: nullableNumber(
+        processing.frame_width,
+        "processed frame width",
+      ),
+
+      frame_height: nullableNumber(
+        processing.frame_height,
+        "processed frame height",
+      ),
+
+      detector: nullableString(processing.detector, "detector name"),
+
+      tracker: nullableString(processing.tracker, "tracker name"),
+
+      team_classifier: nullableString(
+        processing.team_classifier,
+        "team classifier",
+      ),
+
+      processing_started_at: nullableString(
+        processing.processing_started_at,
+        "processing start",
+      ),
+
+      processing_finished_at: nullableString(
+        processing.processing_finished_at,
+        "processing finish",
+      ),
+
+      detector_weights: nullableString(
+        processing.detector_weights,
+        "detector weights",
+      ),
+
+      tracker_config: nullableString(
+        processing.tracker_config,
+        "tracker config",
+      ),
+
+      team_feature_model: nullableString(
+        processing.team_feature_model,
+        "feature model",
+      ),
+
+      pipeline_version: nullableString(
+        processing.pipeline_version,
+        "pipeline version",
+      ),
+
+      pitch_top_ratio: nullableNumber(
+        processing.pitch_top_ratio,
+        "pitch top ratio",
+      ),
+
+      pitch_polygon: parsePitchPolygon(processing.pitch_polygon),
+
+      pitch_filter: record(processing.pitch_filter) ?? undefined,
+    }
+  : null;
+
   if (
     (videoMetadata &&
       ((videoMetadata.fps !== null && videoMetadata.fps <= 0) ||
@@ -253,30 +443,37 @@ function parseMetadata(value: unknown, expectedMatchId: string): MatchData {
     throw new Error("Detection bounding box exceeds processed frame bounds");
   }
 
-  const fallbackFrameHeight = Array.isArray(value) ? 720 : null;
-  const frameHeightForRole =
-    processingMetadata?.frame_height ?? fallbackFrameHeight;
-  const pitchTopRatio =
-    processingMetadata?.pitch_top_ratio ?? (frameHeightForRole ? 0.42 : null);
-  if (pitchTopRatio !== null && frameHeightForRole) {
-    for (const frame of frames) {
-      for (const detection of frame.detections) {
-        if (
-          detection.class_name === "person" &&
-          detection.role === undefined
-        ) {
-          const outOfPitch = detection.bbox[3] < frameHeightForRole * pitchTopRatio;
-          detection.role = outOfPitch ? "out_of_pitch_person" : "outfield_player";
-          detection.is_out_of_pitch = outOfPitch;
-          detection.on_pitch = !outOfPitch;
-          if (outOfPitch) {
-            detection.team_id = null;
-            detection.team_confidence = null;
-          }
-        }
+const pitchPolygon = processingMetadata?.pitch_polygon;
+
+if (pitchPolygon) {
+  for (const frame of frames) {
+    for (const detection of frame.detections) {
+      if (
+        detection.class_name !== "person" ||
+        detection.on_pitch !== null ||
+        detection.role !== undefined
+      ) {
+        continue;
+      }
+
+      const footPoint = getFootPoint(detection.bbox);
+
+      const insidePitch = isPointInsidePolygon(footPoint, pitchPolygon);
+
+      detection.on_pitch = insidePitch;
+
+      detection.is_out_of_pitch = !insidePitch;
+
+      detection.role = insidePitch ? "player" : "out_of_pitch_person";
+
+      if (!insidePitch) {
+        detection.team_id = null;
+        detection.team_confidence = null;
       }
     }
   }
+}
+
 
   const statistics =
     record(input?.statistics) as Record<string, unknown> | null;
@@ -326,165 +523,253 @@ export async function readMatchFrames(matchId: string): Promise<FrameData[]> {
   return (await readMatchData(matchId)).frames;
 }
 
+
+
 function buildTeamDistribution(frames: FrameData[]): DistributionItem[] {
-  const votesByPlayer = new Map<string, Map<string, number>>();
+  type TeamVote = {
+    totalWeight: number;
+    observations: number;
+    confidenceSum: number;
+  };
+
+  const votesByPlayer = new Map<string, Map<string, TeamVote>>();
+
   const trackedPlayers = new Set<string>();
 
   for (const frame of frames) {
     for (const detection of frame.detections) {
-      if (
-        detection.class_name !== "person"
-        || detection.track_id === null
-        || detection.on_pitch !== true
-        || detection.role === "referee"
-        || detection.role === "goalkeeper"
-      ) continue;
+      if (!isEligiblePlayer(detection)) {
+        continue;
+      }
+
+      if (detection.track_id === null) {
+        continue;
+      }
+
       const playerId = String(detection.track_id);
+
       trackedPlayers.add(playerId);
-      if (detection.team_id === null) continue;
-      const votes = votesByPlayer.get(playerId) ?? new Map<string, number>();
+
+      if (!isEligibleTeamMember(detection)) {
+        continue;
+      }
+
       const teamId = String(detection.team_id);
-      votes.set(teamId, (votes.get(teamId) ?? 0) + 1);
+
+      const confidence = detection.team_confidence ?? 0.5;
+
+      const votes = votesByPlayer.get(playerId) ?? new Map<string, TeamVote>();
+
+      const current = votes.get(teamId) ?? {
+        totalWeight: 0,
+        observations: 0,
+        confidenceSum: 0,
+      };
+
+      current.totalWeight += confidence;
+      current.observations += 1;
+      current.confidenceSum += confidence;
+
+      votes.set(teamId, current);
+
       votesByPlayer.set(playerId, votes);
     }
   }
 
-  if (trackedPlayers.size === 0) return [];
   const assignedTeams = new Map<string, Set<string>>();
+
   const unassignedPlayers = new Set<string>();
+
   for (const playerId of trackedPlayers) {
     const votes = Array.from(votesByPlayer.get(playerId) ?? []).sort(
-      (left, right) => right[1] - left[1],
+      (a, b) => b[1].totalWeight - a[1].totalWeight,
     );
-    if (!votes.length || (votes.length > 1 && votes[0][1] === votes[1][1])) {
+
+    if (votes.length === 0) {
       unassignedPlayers.add(playerId);
       continue;
     }
-    const teamPlayers = assignedTeams.get(votes[0][0]) ?? new Set<string>();
-    teamPlayers.add(playerId);
-    assignedTeams.set(votes[0][0], teamPlayers);
+
+    const [winnerTeam, winnerVote] = votes[0];
+
+    const totalWeight = votes.reduce(
+      (sum, [, vote]) => sum + vote.totalWeight,
+      0,
+    );
+
+    const secondWeight = votes[1]?.[1].totalWeight ?? 0;
+
+    const winnerShare =
+      totalWeight > 0 ? winnerVote.totalWeight / totalWeight : 0;
+
+    const winnerAverageConfidence =
+      winnerVote.observations > 0
+        ? winnerVote.confidenceSum / winnerVote.observations
+        : 0;
+
+    const voteMargin =
+      totalWeight > 0
+        ? (winnerVote.totalWeight - secondWeight) / totalWeight
+        : 0;
+
+    const isReliable =
+      winnerAverageConfidence >= MIN_TEAM_CONFIDENCE &&
+      winnerShare >= MIN_TEAM_VOTE_SHARE &&
+      voteMargin >= MIN_TEAM_VOTE_MARGIN;
+
+    if (!isReliable) {
+      unassignedPlayers.add(playerId);
+      continue;
+    }
+
+    const players = assignedTeams.get(winnerTeam) ?? new Set<string>();
+
+    players.add(playerId);
+
+    assignedTeams.set(winnerTeam, players);
   }
 
-  const entries = Array.from(assignedTeams, ([teamId, players]) => ({
-    name: `الفريق ${teamId}`,
-    count: players.size,
-  })).sort((left, right) => left.name.localeCompare(right.name));
-  if (unassignedPlayers.size > 0) {
-    entries.push({ name: "تصنيف يحتاج مراجعة", count: unassignedPlayers.size });
+  const entries: DistributionItem[] = [];
+
+  for (const [teamId, players] of assignedTeams) {
+    entries.push({
+      name: `الفريق ${teamId}`,
+      count: players.size,
+      color: "",
+    });
   }
+
+  if (unassignedPlayers.size > 0) {
+    entries.push({
+      name: "تصنيف يحتاج مراجعة",
+      count: unassignedPlayers.size,
+      color: "",
+    });
+  }
+
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+
   return entries.map((entry, index) => ({
     ...entry,
     color: DISTRIBUTION_COLORS[index % DISTRIBUTION_COLORS.length],
   }));
 }
 
-export function buildMatchSummary(matchId: string, data: MatchData): MatchSummary {
+
+
+export function buildMatchSummary(
+  matchId: string,
+  data: MatchData,
+): MatchSummary {
   const { frames } = data;
+
   const allDetections = frames.flatMap((frame) => frame.detections);
-  const people = allDetections.filter(
-    (detection) => detection.class_name === "person",
+
+  const people = allDetections.filter((d) => d.class_name === "person");
+
+  const onPitchPeople = people.filter((d) => d.on_pitch === true);
+
+  const eligiblePlayers = people.filter(isEligiblePlayer);
+
+  const trackedPlayers = new Set(
+    eligiblePlayers
+      .filter((d) => d.track_id !== null)
+      .map((d) => String(d.track_id)),
   );
-  const onPitchPlayers = allDetections.filter(
-    (detection) =>
-      detection.class_name === "person" &&
-      detection.on_pitch === true &&
-      detection.role !== "referee" &&
-      detection.role !== "unknown" &&
-      (detection.team_id !== null || detection.role === "goalkeeper"),
-  );
-  const onPitchPeople = allDetections.filter(
-    (detection) =>
-      detection.class_name === "person" &&
-      detection.on_pitch === true,
-  );
-  const trackedPeople = new Set(
-    onPitchPlayers
-      .filter((detection) => detection.track_id !== null)
-      .map((detection) => String(detection.track_id)),
-  );
-  const hasUntrackedPeople = onPitchPlayers.some((detection) => detection.track_id === null);
-  const uniquePlayers =
-    hasUntrackedPeople && onPitchPlayers.length > 0 ? null : trackedPeople.size;
+
+  const hasUntrackedPlayers = eligiblePlayers.some((d) => d.track_id === null);
+
+  const uniquePlayers = hasUntrackedPlayers ? null : trackedPlayers.size;
+
   const uncertainPitchTracks = new Set(
-    allDetections
-      .filter((detection) => detection.class_name === "person" && detection.on_pitch === null)
-      .map((detection) => detection.track_id)
-      .filter((trackId): trackId is TeamId => trackId !== null)
+    people
+      .filter((d) => d.on_pitch === null)
+      .map((d) => d.track_id)
+      .filter((id): id is TeamId => id !== null)
       .map(String),
   );
+
   const refereeTracks = new Set(
-    allDetections
-      .filter((detection) => detection.class_name === "person" && detection.role === "referee")
-      .map((detection) => detection.track_id)
-      .filter((trackId): trackId is TeamId => trackId !== null)
+    people
+      .filter((d) => d.role === "referee")
+      .map((d) => d.track_id)
+      .filter((id): id is TeamId => id !== null)
       .map(String),
   );
+
   const goalkeeperTracks = new Set(
-    allDetections
-      .filter((detection) => detection.class_name === "person" && detection.role === "goalkeeper")
-      .map((detection) => detection.track_id)
-      .filter((trackId): trackId is TeamId => trackId !== null)
+    people
+      .filter((d) => d.role === "goalkeeper")
+      .map((d) => d.track_id)
+      .filter((id): id is TeamId => id !== null)
       .map(String),
   );
-  const unassignedPitchTracks = new Set(
-    onPitchPeople
-      .filter(
-        (detection) =>
-          detection.team_id === null &&
-          detection.role !== "referee" &&
-          detection.role !== "goalkeeper" &&
-          detection.track_id !== null,
-      )
-      .map((detection) => String(detection.track_id)),
-  );
-  const unassignedPitchDetections = onPitchPeople.filter(
-    (detection) =>
-      detection.team_id === null &&
-      detection.role !== "referee" &&
-      detection.role !== "goalkeeper",
+
+  const unassignedPitchDetections = eligiblePlayers.filter(
+    (d) => d.team_id === null,
   ).length;
+
+  const unassignedPitchTracks = new Set(
+    eligiblePlayers
+      .filter((d) => d.team_id === null && d.track_id !== null)
+      .map((d) => String(d.track_id)),
+  );
+
   const timeline: TimelinePoint[] = frames.map((frame) => ({
     frameIndex: frame.frame_index,
     frame: frame.frame,
-    people: frame.detections.filter(
-      (detection) =>
-        detection.class_name === "person" &&
-        detection.on_pitch === true,
-    ).length,
+
+    people: frame.detections.filter(isEligiblePlayer).length,
+
     objects: frame.detections.length,
   }));
 
   return {
     id: matchId,
+
     frameCount: frames.length,
+
     detectionsCount: allDetections.length,
+
     personDetections: people.length,
+
     onPitchPersonDetections: onPitchPeople.length,
-    offPitchPersonDetections: allDetections.filter(
-      (detection) =>
-        detection.class_name === "person" &&
-        (detection.on_pitch === false || detection.role === "out_of_pitch_person"),
-    ).length,
-    uncertainPitchDetections: allDetections.filter(
-      (detection) => detection.class_name === "person" && detection.on_pitch === null,
-    ).length,
-    playersDetected: uniquePlayers ?? onPitchPlayers.length,
+
+    offPitchPersonDetections: people.filter((d) => d.on_pitch === false).length,
+
+    uncertainPitchDetections: people.filter((d) => d.on_pitch === null).length,
+
+    playersDetected: uniquePlayers ?? eligiblePlayers.length,
+
     uniquePlayers,
+
     totalBallDetections: allDetections.filter(
-      (detection) => detection.class_name === "sports ball",
+      (d) => d.class_name === "sports ball",
     ).length,
-    averageObjectsPerFrame: frames.length ? allDetections.length / frames.length : 0,
+
+    averageObjectsPerFrame:
+      frames.length > 0 ? allDetections.length / frames.length : 0,
+
     teamDistribution: buildTeamDistribution(frames),
+
     timeline,
+
     videoMetadata: data.videoMetadata,
+
     processingMetadata: data.processingMetadata,
+
     refereeTracks: refereeTracks.size,
+
     goalkeeperTracks: goalkeeperTracks.size,
+
     unknownPitchTracks: uncertainPitchTracks.size,
+
     unassignedPitchTracks: unassignedPitchTracks.size,
+
     unassignedPitchDetections,
   };
 }
+
 
 export function getFrameAssetPath(
   outputDirectory: string,

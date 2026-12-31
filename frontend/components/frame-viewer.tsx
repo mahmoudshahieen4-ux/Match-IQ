@@ -33,7 +33,9 @@ export default function FrameViewer({
   onFrameChange,
 }: FrameViewerProps) {
   const [imageFailed, setImageFailed] = useState(false);
-  const peopleCount = frame.detections.filter((item) => item.class_name === "person").length;
+  const peopleCount = frame.detections.filter(
+    (item) => item.class_name === "person",
+  ).length;
   const onPitchCount = frame.detections.filter(
     (item) => item.class_name === "person" && item.on_pitch === true,
   ).length;
@@ -51,9 +53,14 @@ export default function FrameViewer({
     { id: "team", label: "الفِرق", icon: Crosshair },
   ] satisfies Array<{ id: FrameView; label: string; icon: typeof ImageIcon }>;
   useEffect(() => setImageFailed(false), [imageUrl]);
-  const timeLabel = frame.timestamp === null
-    ? "التوقيت غير متاح"
-    : `${Math.floor(frame.timestamp / 60).toString().padStart(2, "0")}:${Math.floor(frame.timestamp % 60).toString().padStart(2, "0")}`;
+  const timeLabel =
+    frame.timestamp === null
+      ? "التوقيت غير متاح"
+      : `${Math.floor(frame.timestamp / 60)
+          .toString()
+          .padStart(2, "0")}:${Math.floor(frame.timestamp % 60)
+          .toString()
+          .padStart(2, "0")}`;
 
   return (
     <section className="grid grid-cols-1 gap-4 2xl:grid-cols-[minmax(0,1fr)_320px]">
@@ -65,7 +72,9 @@ export default function FrameViewer({
             </span>
             <div>
               <h2 className="text-sm font-semibold">عارض الفريمات</h2>
-              <p className="mt-0.5 text-[11px] text-muted">استكشف الإطارات ونتائج الكشف</p>
+              <p className="mt-0.5 text-[11px] text-muted">
+                استكشف الإطارات ونتائج الكشف
+              </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.07] bg-[#090f16] p-1">
@@ -94,7 +103,10 @@ export default function FrameViewer({
         <div className="soft-grid relative flex min-h-[260px] items-center justify-center bg-[#070b10] p-3 sm:min-h-[380px] sm:p-5">
           <div className="relative h-[min(60vh,560px)] min-h-[220px] w-full">
             {imageFailed ? (
-              <div role="status" className="grid h-full place-items-center rounded-lg border border-white/[0.06] text-sm text-slate-500">
+              <div
+                role="status"
+                className="grid h-full place-items-center rounded-lg border border-white/[0.06] text-sm text-slate-500"
+              >
                 صورة الفريم غير متاحة
               </div>
             ) : (
@@ -113,19 +125,34 @@ export default function FrameViewer({
             {viewOptions.find((option) => option.id === view)?.label}
           </div>
           <div className="absolute bottom-5 left-5 rounded-lg border border-white/10 bg-black/60 px-2.5 py-1.5 text-[10px] text-slate-200 backdrop-blur">
-            {peopleCount.toLocaleString("ar")} أشخاص · {onPitchCount.toLocaleString("ar")} داخل الملعب · {outOfPitchCount.toLocaleString("ar")} خارج الملعب{uncertainPitchCount > 0 ? ` · ${uncertainPitchCount.toLocaleString("ar")} غير محسوم` : ""}
+            {peopleCount.toLocaleString("ar")} أشخاص ·{" "}
+            {onPitchCount.toLocaleString("ar")} داخل الملعب ·{" "}
+            {outOfPitchCount.toLocaleString("ar")} خارج الملعب
+            {uncertainPitchCount > 0
+              ? ` · ${uncertainPitchCount.toLocaleString("ar")} غير محسوم`
+              : ""}
           </div>
         </div>
 
         <div className="border-t border-white/[0.06] px-4 py-4 sm:px-5">
           <div className="mb-3 flex items-center justify-between">
             <span className="text-xs font-medium text-slate-200">
-              الفريم <span className="text-accent">{(frameIndex + 1).toLocaleString("ar")}</span>
-              <span className="text-slate-500"> / {frameCount.toLocaleString("ar")}</span>
+              الفريم{" "}
+              <span className="text-accent">
+                {(frameIndex + 1).toLocaleString("ar")}
+              </span>
+              <span className="text-slate-500">
+                {" "}
+                / {frameCount.toLocaleString("ar")}
+              </span>
             </span>
-            <span className="font-mono text-[10px] text-muted" dir="ltr">{frame.frame}</span>
+            <span className="font-mono text-[10px] text-muted" dir="ltr">
+              {frame.frame}
+            </span>
           </div>
-          <p className="mb-3 text-[10px] text-slate-500">وقت الفيديو: {timeLabel}</p>
+          <p className="mb-3 text-[10px] text-slate-500">
+            وقت الفيديو: {timeLabel}
+          </p>
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -162,9 +189,14 @@ export default function FrameViewer({
         <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-4">
           <div>
             <h2 className="text-sm font-semibold">تفاصيل الفريم</h2>
-            <p className="mt-1 text-[11px] text-muted">بيانات الكشف كما وردت في JSON</p>
+            <p className="mt-1 text-[11px] text-muted">
+              بيانات الكشف كما وردت في JSON
+            </p>
           </div>
-          <span className="rounded-lg bg-white/[0.05] px-2 py-1 font-mono text-[10px] text-slate-400" dir="ltr">
+          <span
+            className="rounded-lg bg-white/[0.05] px-2 py-1 font-mono text-[10px] text-slate-400"
+            dir="ltr"
+          >
             {frame.detections.length} items
           </span>
         </div>
@@ -172,40 +204,98 @@ export default function FrameViewer({
           <table className="w-full text-right text-xs">
             <thead className="sticky top-0 bg-[#111923] text-[10px] text-muted">
               <tr>
-                <th className="px-4 py-3 font-medium">الفئة</th>
-                <th className="px-2 py-3 font-medium">الثقة</th>
-                <th className="px-4 py-3 font-medium">المعرّف</th>
-                <th className="px-3 py-3 font-medium">الفريق</th>
+                <th className="px-3 py-3 font-medium">الفئة</th>
+                <th className="px-2 py-3 font-medium">ثقة الكشف</th>
+                <th className="px-2 py-3 font-medium">المعرّف</th>
+                <th className="px-2 py-3 font-medium">حالة الملعب</th>
+                <th className="px-3 py-3 font-medium">التصنيف</th>
               </tr>
             </thead>
+
             <tbody className="divide-y divide-white/[0.045]">
-              {frame.detections.map((detection, index) => (
-                <tr key={`${detection.track_id ?? "d"}-${index}`} className="text-slate-300">
-                  <td className="px-4 py-3">
-                    <span className={`mr-0.5 inline-block h-1.5 w-1.5 rounded-full ${detection.class_name === "sports ball" ? "bg-amber-300" : "bg-accent"}`} />
-                    <span className="mr-2">{detection.class_name === "sports ball" ? "كرة" : detection.class_name === "person" ? "شخص" : detection.class_name}</span>
-                  </td>
-                  <td className="px-2 py-3 font-mono text-[10px]" dir="ltr">{(detection.confidence * 100).toFixed(1)}%</td>
-                  <td className="px-4 py-3 font-mono text-[10px] text-slate-500" dir="ltr">
-                    {detection.track_id ?? "—"}
-                  </td>
-                  <td className="px-3 py-3 text-[10px] text-slate-400">
-                    {detection.on_pitch === null
-                      ? "حالة الملعب غير محسومة"
-                      : detection.is_out_of_pitch
+              {frame.detections.map((detection, index) => {
+                const pitchStatus =
+                  detection.on_pitch === true
+                    ? "داخل الملعب"
+                    : detection.on_pitch === false
                       ? "خارج الملعب"
-                      : detection.role === "referee"
-                        ? "حكم"
-                      : detection.role === "goalkeeper"
-                        ? "حارس مرمى"
-                      : detection.team_id === null
-                        ? "تصنيف يحتاج مراجعة"
-                      : `الفريق ${detection.team_id}${detection.team_confidence === null ? "" : ` · ${(detection.team_confidence * 100).toFixed(0)}%`}`}
+                      : "غير محسوم";
+
+                const classification =
+                  detection.role === "referee"
+                    ? "حكم"
+                    : detection.role === "goalkeeper"
+                      ? "حارس مرمى"
+                      : detection.role === "unknown"
+                        ? "غير معروف"
+                        : detection.team_id === null
+                          ? "غير مصنف"
+                          : `الفريق ${detection.team_id}`;
+
+                return (
+                  <tr
+                    key={`${detection.track_id ?? "d"}-${index}`}
+                    className="text-slate-300"
+                  >
+                    <td className="px-3 py-3">
+                      {detection.class_name === "sports ball"
+                        ? "كرة"
+                        : detection.class_name === "person"
+                          ? "شخص"
+                          : detection.class_name}
+                    </td>
+
+                    <td className="px-2 py-3 font-mono text-[10px]" dir="ltr">
+                      {(detection.confidence * 100).toFixed(1)}%
+                    </td>
+
+                    <td
+                      className="px-2 py-3 font-mono text-[10px] text-slate-500"
+                      dir="ltr"
+                    >
+                      {detection.track_id ?? "—"}
+                    </td>
+
+                    <td className="px-2 py-3 text-[10px]">
+                      <span
+                        className={
+                          detection.on_pitch === true
+                            ? "text-emerald-300"
+                            : detection.on_pitch === false
+                              ? "text-rose-300"
+                              : "text-amber-300"
+                        }
+                      >
+                        {pitchStatus}
+                      </span>
+                    </td>
+
+                    <td className="px-3 py-3 text-[10px]">
+                      <div>{classification}</div>
+
+                      {detection.team_confidence !== null && (
+                        <div className="mt-1 text-slate-500">
+                          ثقة الفريق:{" "}
+                          {(detection.team_confidence * 100).toFixed(1)}%
+                        </div>
+                      )}
+
+                      {detection.role && (
+                        <div className="mt-1 text-slate-500">
+                          {detection.role}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+
+              {frame.detections.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-10 text-center text-muted">
+                    لا توجد اكتشافات في هذا الفريم
                   </td>
                 </tr>
-              ))}
-              {frame.detections.length === 0 && (
-                <tr><td colSpan={4} className="px-4 py-10 text-center text-muted">لا توجد اكتشافات في هذا الفريم</td></tr>
               )}
             </tbody>
           </table>

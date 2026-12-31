@@ -21,9 +21,7 @@ outputs/                  Generated frames and analysis results
 tests/                    Python tests
 ```
 
-Generated data and media are kept under `outputs/` and `data/`. These folders
-are not project documentation or implementation duplicates.
-
+Generated data and media are kept under `outputs/` and `data/`.
 ## Installation
 
 Requirements: Python 3.10+, Node.js 20+, and `yolo11s.pt` in the repository

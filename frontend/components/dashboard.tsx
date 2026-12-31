@@ -1,22 +1,26 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Activity,
   ChevronDown,
   CircleHelp,
   CircleUserRound,
+  FileVideo,
   Goal,
+  LoaderCircle,
   Search,
   ShieldCheck,
   Sparkles,
+  Upload,
 } from "lucide-react";
 import Image from "next/image";
 import AnalyticsCharts from "@/components/analytics-charts";
 import FrameViewer from "@/components/frame-viewer";
 import KpiCards from "@/components/kpi-cards";
+import MatchInsights from "@/components/match-insights";
 import brandLogo from "@/logo/jpeg.png";
-import type { FrameView, MatchResponse } from "@/lib/types";
+import type { AnalysisJob, FrameView, MatchResponse } from "@/lib/types";
 
 export default function Dashboard() {
   const [matches, setMatches] = useState<string[]>([]);
@@ -28,6 +32,10 @@ export default function Dashboard() {
   const [data, setData] = useState<MatchResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [analysisJob, setAnalysisJob] = useState<AnalysisJob | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -83,6 +91,103 @@ export default function Dashboard() {
 
     return () => controller.abort();
   }, [matchId, frameIndex]);
+
+  useEffect(() => {
+    const jobId = analysisJob?.id;
+    const jobStatus = analysisJob?.status;
+    if (
+      !jobId ||
+      (jobStatus !== "queued" && jobStatus !== "running")
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const pollJob = async () => {
+      try {
+        const response = await fetch(
+          `/api/matches/upload/${jobId}`,
+          { signal: controller.signal },
+        );
+        if (!response.ok) {
+          const result = (await response.json()) as { error?: string };
+          throw new Error(result.error ?? "تعذّر قراءة حالة التحليل");
+        }
+        const result = (await response.json()) as { job: AnalysisJob };
+        if (result.job.status === "completed") {
+          const matchesResponse = await fetch("/api/matches", {
+            signal: controller.signal,
+          });
+          if (!matchesResponse.ok) {
+            throw new Error("اكتمل التحليل، لكن تعذّر تحديث قائمة المباريات");
+          }
+          const matchesResult = (await matchesResponse.json()) as {
+            matches: Array<{ id: string; frameCount: number; available: boolean }>;
+          };
+          setAnalysisJob(result.job);
+          setMatches(matchesResult.matches.map((match) => match.id));
+          setData(null);
+          setLoading(true);
+          setMatchId(result.job.matchId);
+          setFrameIndex(0);
+        } else if (result.job.status === "failed") {
+          setAnalysisJob(result.job);
+          setUploadError(result.job.error ?? "فشل تحليل الفيديو");
+        } else {
+          setAnalysisJob(result.job);
+          timer = setTimeout(pollJob, 2500);
+        }
+      } catch (reason: unknown) {
+        if (reason instanceof Error && reason.name !== "AbortError") {
+          setUploadError(reason.message);
+        }
+      }
+    };
+
+    timer = setTimeout(pollJob, 1500);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [analysisJob?.id, analysisJob?.status]);
+
+  async function handleVideoUpload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    if (!uploadFile) {
+      setUploadError("اختر ملف فيديو أولاً");
+      return;
+    }
+
+    setUploading(true);
+    setUploadError(null);
+    setAnalysisJob(null);
+    try {
+      const form = new FormData();
+      form.append("video", uploadFile);
+      const response = await fetch("/api/matches/upload", {
+        method: "POST",
+        body: form,
+      });
+      const result = (await response.json()) as {
+        job?: AnalysisJob;
+        error?: string;
+      };
+      if (!response.ok || !result.job) {
+        throw new Error(result.error ?? "تعذّر رفع الفيديو");
+      }
+      setAnalysisJob(result.job);
+      setUploadFile(null);
+      formElement.reset();
+    } catch (reason: unknown) {
+      setUploadError(
+        reason instanceof Error ? reason.message : "تعذّر رفع الفيديو",
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
 
   const filteredMatches = useMemo(
     () => matches.filter((match) => match.toLowerCase().includes(search.trim().toLowerCase())),
@@ -146,6 +251,64 @@ export default function Dashboard() {
             <span className="h-1.5 w-1.5 rounded-full bg-accent shadow-[0_0_8px_#b7f36b]" />
           </div>
         </div>
+
+        <form
+          onSubmit={handleVideoUpload}
+          className="mt-6 rounded-xl border border-accent/15 bg-accent/[0.035] p-3.5"
+        >
+          <div className="mb-3 flex items-center gap-2 text-slate-200">
+            <FileVideo size={15} className="text-accent" />
+            <span className="text-[11px] font-medium">تحليل فيديو جديد</span>
+          </div>
+          <label
+            htmlFor="match-video-upload"
+            className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-white/[0.12] bg-black/10 px-3 py-2.5 text-[10px] text-slate-400 hover:border-accent/40"
+          >
+            <Upload size={14} className="shrink-0 text-slate-500" />
+            <span className="min-w-0 flex-1 truncate">
+              {uploadFile?.name ?? "اختر ملف فيديو"}
+            </span>
+            <input
+              id="match-video-upload"
+              type="file"
+              accept=".mp4,.m4v,.mov,.avi,.mkv,.webm,video/*"
+              className="sr-only"
+              onChange={(event) => {
+                setUploadFile(event.target.files?.[0] ?? null);
+                setUploadError(null);
+              }}
+            />
+          </label>
+          <button
+            type="submit"
+            disabled={!uploadFile || uploading || analysisJob?.status === "running"}
+            className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-3 py-2 text-[11px] font-semibold text-[#10170b] transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {uploading || analysisJob?.status === "running" ? (
+              <LoaderCircle size={14} className="animate-spin" />
+            ) : (
+              <Sparkles size={14} />
+            )}
+            {uploading
+              ? "جارٍ رفع الفيديو..."
+              : analysisJob?.status === "running"
+                ? "جارٍ تحليل الفيديو..."
+                : "رفع وبدء التحليل"}
+          </button>
+          {analysisJob?.status === "completed" && (
+            <p className="mt-2 text-[10px] text-accent">
+              اكتمل التحليل وتم فتح المباراة الجديدة.
+            </p>
+          )}
+          {uploadError && (
+            <p role="alert" className="mt-2 text-[10px] leading-5 text-rose-300">
+              {uploadError}
+            </p>
+          )}
+          <p className="mt-2 text-[9px] leading-4 text-slate-600">
+            MP4 أو MOV أو AVI أو MKV أو WebM · حتى 500 ميغابايت
+          </p>
+        </form>
 
         <div className="mt-8">
           <div className="mb-3 flex items-center justify-between px-2">
@@ -219,7 +382,7 @@ export default function Dashboard() {
         </div>
 
         <div className="mt-8 flex items-center gap-2 px-2 text-[10px] text-slate-600">
-          <ShieldCheck size={13} /> بيانات محلية · لا يتم تشغيل النموذج
+          <ShieldCheck size={13} /> معالجة محلية للفيديوهات المرفوعة
         </div>
       </aside>
 
@@ -401,6 +564,7 @@ export default function Dashboard() {
               teamDistribution={data.summary.teamDistribution}
               timeline={data.summary.timeline}
             />
+            <MatchInsights possession={data.summary.possession} />
             {data.summary.uniquePlayers === null && (
               <div className="flex items-start gap-2 rounded-xl border border-amber-300/10 bg-amber-300/[0.04] px-4 py-3 text-[11px] leading-5 text-amber-100/70">
                 <CircleHelp

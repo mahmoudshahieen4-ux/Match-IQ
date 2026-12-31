@@ -6,9 +6,13 @@ import type {
   DistributionItem,
   FrameData,
   FrameView,
+  MatchMoment,
   MatchSummary,
+  PlayerPossession,
+  PossessionAnalysis,
   ProcessingMetadata,
   TeamId,
+  TeamPossession,
   TimelinePoint,
   VideoMetadata,
 } from "@/lib/types";
@@ -131,6 +135,27 @@ function isEligibleTeamMember(detection: Detection): boolean {
     isEligiblePlayer(detection) &&
     detection.track_id !== null &&
     detection.team_id !== null
+  );
+}
+
+function isEligiblePossessionPlayer(detection: Detection): boolean {
+  if (
+    detection.class_name !== "person" ||
+    detection.role === "referee" ||
+    detection.role === "unknown" ||
+    detection.role === "out_of_pitch_person" ||
+    detection.role === "sports_ball" ||
+    detection.is_out_of_pitch === true ||
+    detection.on_pitch === false
+  ) {
+    return false;
+  }
+
+  return (
+    detection.on_pitch === true ||
+    detection.role === "player" ||
+    detection.role === "outfield_player" ||
+    detection.role === "goalkeeper"
   );
 }
 ///////////////////////////////////////////////////////////////////////////////
@@ -655,6 +680,297 @@ function buildTeamDistribution(frames: FrameData[]): DistributionItem[] {
   }));
 }
 
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2
+    ? sorted[middle]
+    : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+function frameInterval(
+  frames: FrameData[],
+  index: number,
+  fallbackInterval: number,
+  medianInterval: number,
+): number {
+  const current = frames[index]?.timestamp;
+  const next = frames[index + 1]?.timestamp;
+  if (current !== null && next !== null && current !== undefined && next !== undefined) {
+    const interval = next - current;
+    if (Number.isFinite(interval) && interval > 0) {
+      return Math.min(interval, medianInterval > 0 ? medianInterval * 1.5 : interval);
+    }
+  }
+  return fallbackInterval;
+}
+
+function buildPossessionAnalysis(
+  frames: FrameData[],
+  targetFps: number | null,
+): PossessionAnalysis {
+  const timestampIntervals = frames.slice(1).flatMap((frame, index) => {
+    const previous = frames[index].timestamp;
+    const current = frame.timestamp;
+    return previous !== null &&
+      current !== null &&
+      previous !== undefined &&
+      current !== undefined &&
+      current > previous
+      ? [current - previous]
+      : [];
+  });
+  const fallbackInterval =
+    targetFps !== null && Number.isFinite(targetFps) && targetFps > 0
+      ? 1 / targetFps
+      : 0;
+  const typicalInterval = median(timestampIntervals) || fallbackInterval;
+  const snapshots: Array<{
+    frameIndex: number;
+    timestamp: number | null;
+    teamId: TeamId;
+  }> = [];
+  const teamStats = new Map<string, TeamPossession>();
+  const playerStats = new Map<string, PlayerPossession>();
+  let observedBallFrames = 0;
+  let controlledBallFrames = 0;
+  let controlledSeconds = 0;
+
+  for (const frame of frames) {
+    for (const detection of frame.detections) {
+      if (
+        !isEligiblePossessionPlayer(detection) ||
+        detection.team_id === null ||
+        (detection.team_confidence ?? 0.5) < MIN_TEAM_CONFIDENCE
+      ) {
+        continue;
+      }
+
+      const teamKey = String(detection.team_id);
+      if (!teamStats.has(teamKey)) {
+        teamStats.set(teamKey, {
+          teamId: detection.team_id,
+          seconds: 0,
+          percentage: 0,
+          frames: 0,
+        });
+      }
+    }
+  }
+
+  frames.forEach((frame, frameIndex) => {
+    const balls = frame.detections.filter(
+      (detection) =>
+        detection.class_name === "sports ball" &&
+        detection.confidence >= 0.1,
+    );
+    if (balls.length === 0) return;
+    observedBallFrames += 1;
+
+    const players = frame.detections.filter(
+      (detection) =>
+        isEligiblePossessionPlayer(detection) &&
+        detection.team_id !== null &&
+        detection.track_id !== null &&
+        (detection.team_confidence ?? 0.5) >= MIN_TEAM_CONFIDENCE,
+    );
+    let bestPossession:
+      | {
+          player: Detection;
+          confidence: number;
+        }
+      | undefined;
+
+    for (const ball of balls) {
+      const ballX = (ball.bbox[0] + ball.bbox[2]) / 2;
+      const ballY = (ball.bbox[1] + ball.bbox[3]) / 2;
+      const candidates = players
+        .map((player) => {
+          const [x1, y1, x2, y2] = player.bbox;
+          const playerHeight = y2 - y1;
+          const tolerance = Math.max(18, playerHeight * 1.2);
+          const distance = Math.hypot(
+            ballX - (x1 + x2) / 2,
+            ballY - y2,
+          );
+          return {
+            player,
+            normalizedDistance: distance / tolerance,
+          };
+        })
+        .sort((left, right) => left.normalizedDistance - right.normalizedDistance);
+
+      const nearest = candidates[0];
+      if (!nearest || nearest.normalizedDistance > 1) continue;
+      const second = candidates[1];
+      const separation = second
+        ? Math.min(
+            1,
+            (second.normalizedDistance - nearest.normalizedDistance) /
+              Math.max(second.normalizedDistance, 0.01),
+          )
+        : 1;
+      if (second && second.normalizedDistance <= 1 && separation < 0.2) {
+        continue;
+      }
+
+      const playerTeamConfidence = nearest.player.team_confidence ?? 0.5;
+      const confidence =
+        ball.confidence *
+        nearest.player.confidence *
+        playerTeamConfidence *
+        Math.max(0, 1 - nearest.normalizedDistance) *
+        separation;
+      if (confidence < 0.01) continue;
+      if (!bestPossession || confidence > bestPossession.confidence) {
+        bestPossession = {
+          player: nearest.player,
+          confidence,
+        };
+      }
+    }
+
+    if (!bestPossession) return;
+    const { player } = bestPossession;
+    if (player.team_id === null || player.track_id === null) return;
+
+    const duration = frameInterval(
+      frames,
+      frameIndex,
+      fallbackInterval,
+      typicalInterval,
+    );
+    const teamKey = String(player.team_id);
+    const playerKey = `${teamKey}:${String(player.track_id)}`;
+    const team = teamStats.get(teamKey) ?? {
+      teamId: player.team_id,
+      seconds: 0,
+      percentage: 0,
+      frames: 0,
+    };
+    team.seconds += duration;
+    team.frames += 1;
+    teamStats.set(teamKey, team);
+
+    const playerPossession = playerStats.get(playerKey) ?? {
+      trackId: player.track_id,
+      teamId: player.team_id,
+      seconds: 0,
+      percentage: 0,
+      frames: 0,
+    };
+    playerPossession.seconds += duration;
+    playerPossession.frames += 1;
+    playerStats.set(playerKey, playerPossession);
+    controlledBallFrames += 1;
+    controlledSeconds += duration;
+    snapshots.push({
+      frameIndex,
+      timestamp: frame.timestamp,
+      teamId: player.team_id,
+    });
+  });
+
+  const controlledBallObservations = snapshots.length;
+  const teams: TeamPossession[] = Array.from(teamStats.values())
+    .map((team) => ({
+      ...team,
+      seconds: Number(team.seconds.toFixed(2)),
+      percentage: controlledBallObservations
+        ? Number(((team.frames / controlledBallObservations) * 100).toFixed(1))
+        : 0,
+    }))
+    .sort((left, right) => right.seconds - left.seconds);
+  const topPlayers: PlayerPossession[] = Array.from(playerStats.values())
+    .map((player) => ({
+      ...player,
+      seconds: Number(player.seconds.toFixed(2)),
+      percentage: controlledBallObservations
+        ? Number(((player.frames / controlledBallObservations) * 100).toFixed(1))
+        : 0,
+    }))
+    .sort((left, right) => right.seconds - left.seconds)
+    .slice(0, 5);
+
+  const moments: MatchMoment[] = [];
+  for (let index = 1; index < snapshots.length - 1; index += 1) {
+    const previous = snapshots[index - 1];
+    const current = snapshots[index];
+    const next = snapshots[index + 1];
+    if (
+      String(previous.teamId) === String(current.teamId) ||
+      String(current.teamId) !== String(next.teamId)
+    ) {
+      continue;
+    }
+    if (
+      previous.timestamp !== null &&
+      next.timestamp !== null &&
+      next.timestamp - previous.timestamp > Math.max(2, typicalInterval * 4)
+    ) {
+      continue;
+    }
+    moments.push({
+      kind: "possession_change",
+      frameIndex: current.frameIndex,
+      timestamp: current.timestamp,
+      title: `انتقال الاستحواذ إلى الفريق ${current.teamId}`,
+      detail: `تغيّر الفريق الأقرب للكرة من الفريق ${previous.teamId} إلى الفريق ${current.teamId}.`,
+    });
+  }
+
+  const peopleCounts = frames.map(
+    (frame) => frame.detections.filter(isEligiblePlayer).length,
+  );
+  const peopleMedian = median(peopleCounts);
+  const activityThreshold = peopleMedian + Math.max(2, peopleMedian * 0.2);
+  const activityPeaks: Array<{ moment: MatchMoment; count: number }> = [];
+  for (let index = 1; index < peopleCounts.length - 1; index += 1) {
+    const count = peopleCounts[index];
+    if (
+      count >= activityThreshold &&
+      count > peopleCounts[index - 1] &&
+      count >= peopleCounts[index + 1]
+    ) {
+      activityPeaks.push({
+        count,
+        moment: {
+          kind: "activity_peak",
+          frameIndex: frames[index].frame_index,
+          timestamp: frames[index].timestamp,
+          title: "ذروة في رصد اللاعبين",
+          detail: `رُصد ${count.toLocaleString("ar")} لاعباً داخل الملعب في هذا الإطار.`,
+        },
+      });
+    }
+  }
+  moments.push(
+    ...activityPeaks
+      .sort((left, right) => right.count - left.count)
+      .slice(0, 3)
+      .map(({ moment }) => moment),
+  );
+  moments.sort((left, right) => {
+    const leftTime = left.timestamp ?? left.frameIndex * fallbackInterval;
+    const rightTime = right.timestamp ?? right.frameIndex * fallbackInterval;
+    return leftTime - rightTime;
+  });
+
+  return {
+    teams,
+    topPlayers,
+    moments: moments.slice(0, 8),
+    controlledSeconds: Number(controlledSeconds.toFixed(2)),
+    analyzedFrameCount: frames.length,
+    observedBallFrames,
+    controlledBallFrames,
+    ballTrackingCoverage: observedBallFrames
+      ? Number(((controlledBallFrames / observedBallFrames) * 100).toFixed(1))
+      : 0,
+  };
+}
+
 
 
 export function buildMatchSummary(
@@ -753,6 +1069,11 @@ export function buildMatchSummary(
     teamDistribution: buildTeamDistribution(frames),
 
     timeline,
+
+    possession: buildPossessionAnalysis(
+      frames,
+      data.processingMetadata?.target_fps ?? null,
+    ),
 
     videoMetadata: data.videoMetadata,
 

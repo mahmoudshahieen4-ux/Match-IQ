@@ -44,6 +44,52 @@ export interface TimelinePoint {
   objects: number;
 }
 
+export interface TeamPossession {
+  teamId: TeamId;
+  seconds: number;
+  percentage: number;
+  frames: number;
+}
+
+export interface PlayerPossession {
+  trackId: TeamId;
+  teamId: TeamId;
+  seconds: number;
+  percentage: number;
+  frames: number;
+}
+
+export interface MatchMoment {
+  kind: "possession_change" | "activity_peak";
+  frameIndex: number;
+  timestamp: number | null;
+  title: string;
+  detail: string;
+}
+
+export interface PossessionAnalysis {
+  teams: TeamPossession[];
+  topPlayers: PlayerPossession[];
+  moments: MatchMoment[];
+  controlledSeconds: number;
+  analyzedFrameCount: number;
+  observedBallFrames: number;
+  controlledBallFrames: number;
+  ballTrackingCoverage: number;
+}
+
+export type AnalysisJobStatus = "queued" | "running" | "completed" | "failed";
+
+export interface AnalysisJob {
+  id: string;
+  matchId: string;
+  status: AnalysisJobStatus;
+  fileName: string;
+  createdAt: string;
+  updatedAt: string;
+  error?: string;
+}
+
 export interface DistributionItem {
   name: string;
   count: number;
@@ -100,6 +146,7 @@ export interface MatchSummary {
 
   teamDistribution: DistributionItem[];
   timeline: TimelinePoint[];
+  possession: PossessionAnalysis;
 
   videoMetadata: VideoMetadata | null;
   processingMetadata: ProcessingMetadata | null;

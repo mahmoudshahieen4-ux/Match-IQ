@@ -75,6 +75,11 @@ button {
 .sidebar {
   grid-column: 2;
   grid-row: 1;
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  overflow-y: auto;
 }
 
 .dashboard-main {
@@ -102,6 +107,9 @@ button {
   .sidebar {
     grid-column: 1;
     grid-row: auto;
+    position: static;
+    height: auto;
+    overflow: visible;
   }
 
   .dashboard-main {
